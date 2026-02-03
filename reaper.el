@@ -5,7 +5,7 @@
 ;; Author: Thomas Fini Hansen <xen@xen.dk>
 ;; Created: August 11, 2019
 ;; Version: 1.0.0
-;; Package-Requires: ((emacs "26.2"))
+;; Package-Requires: ((emacs "27.1") (plz "0.9"))
 ;; Keywords: tools
 ;; URL: https://github.com/xendk/reaper
 
@@ -30,7 +30,7 @@
 ;;; Code:
 (require 'cl-lib)
 (require 'json)
-(require 'url)
+(require 'plz)
 
 ;; Declare what we're using from elsewhere.
 (defvar calc-eval-error)
@@ -614,20 +614,15 @@ Returns task id."
 
 Prepare call to Harvest PATH with HTTP METHOD and PAYLOAD encoded as
 JSON."
-  `(let* ((url-request-method ,method)
-          (url-mime-language-string nil)
-          (url-mime-encoding-string nil)
-          (url-mime-accept-string "application/json")
-          (url-user-agent "Xen's Emacs client (fini@reload.dk)")
-          (url-request-data (if (or (string-equal method "POST")
-                                    (string-equal method "PATCH"))
-                                (encode-coding-string (json-encode ,payload) 'utf-8)
-                              nil))
+  `(let* ((plz-method (intern (downcase ,method)))
           (request-url (format "https://api.harvestapp.com/v2/%s" ,path))
-          (url-request-extra-headers
-           `(("Content-Type" . "application/json")
-             ("Authorization" . ,(concat "Bearer " reaper-api-key))
-             ("Harvest-Account-Id" . ,reaper-account-id))))
+          (request-headers `(("Content-Type" . "application/json")
+                            ("Accept" . "application/json")
+                            ("User-Agent" . "Xen's Emacs client (fini@reload.dk)")
+                            ("Authorization" . ,(concat "Bearer " reaper-api-key))
+                            ("Harvest-Account-Id" . ,reaper-account-id)))
+          (request-body (when ,payload
+                          (encode-coding-string (json-encode ,payload) 'utf-8))))
      ,@body))
 
 (defun reaper-api (method path payload completion-message)
@@ -635,37 +630,21 @@ JSON."
   (reaper--check-credentials)
   (reaper--with-envelope
    method path payload
-   (with-temp-buffer
-     (let ((data (reaper-url-insert-file-contents request-url)))
-       (message "%s" completion-message)
-       data))))
-
-(defun reaper--handle-response (buffer url)
-  "Handle response.
-
-BUFFER is the buffer to insert response into, URL is the URL fetched.
-
-Returns the decoded JSON data."
-  (when (fboundp 'url-http--insert-file-helper)
-    ;; XXX: This is HTTP/S specific and should be moved to url-http
-    ;; instead.  See bug#17549.
-    (url-http--insert-file-helper buffer url))
-  ;; TODO: check url-http-response-status
-  (url-insert-buffer-contents buffer url)
-  (goto-char (point-min))
-  ;; Ensure JSON false values is nil.
-  (defvar json-false)
-  (let ((json-false nil))
-    (json-read)))
-
-(defun reaper-url-insert-file-contents (url)
-  "Quiet version of `url-insert-file-contents'.
-URL, VISIT, BEG, END and REPLACE is the same as for
-`url-insert-file-contents'."
-  ;; The extra t to `url-retrieve-synchronously' is the quiet bit.
-  (let ((buffer (url-retrieve-synchronously url t)))
-    (unless buffer (signal 'file-error (list url "No Data")))
-    (reaper--handle-response buffer url)))
+   (condition-case err
+       (let ((data (plz plz-method request-url
+                     :headers request-headers
+                     :body request-body
+                     :as (lambda ()
+                           (let ((json-false nil))
+                             (json-read)))
+                     :then 'sync
+                     :connect-timeout 5
+                     :timeout 10)))
+         (message "%s" completion-message)
+         data)
+     (plz-error
+      (message "Request failed: %s" (error-message-string err))
+      (signal (car err) (cdr err))))))
 
 (defun reaper-api-async (method path payload callback)
   "Make an asynchronous HTTP call.
@@ -674,12 +653,17 @@ Make a METHOD call to PATH with PAYLOAD and call CALLBACK on completion."
   (reaper--check-credentials)
   (reaper--with-envelope
    method path payload
-   (url-retrieve request-url
-                 #'(lambda (&rest _ignored)
-                     (let ((async-buffer (current-buffer)))
-                       (with-temp-buffer
-                         (funcall callback (reaper--handle-response async-buffer request-url)))))
-                 nil t)))
+   (plz plz-method request-url
+     :headers request-headers
+     :body request-body
+     :as (lambda ()
+           (let ((json-false nil))
+             (json-read)))
+     :then callback
+     :else (lambda (err)
+             (message "Async request failed: %s" (error-message-string err)))
+     :connect-timeout 5
+     :timeout 10)))
 
 (defun reaper-alist-get (symbols alist)
   "Look up the value for the chain of SYMBOLS in ALIST."
